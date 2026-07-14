@@ -318,8 +318,7 @@ venceu e pede troca de contexto se uma de maior prioridade ficou pronta);
 \texttt{taskSELECT\_HIGHEST\_PRIORITY\_TASK}, que pega a lista de prontas de maior
 prioridade via um mapa de bits); \textbf{(3) a troca de contexto} (no \emph{port}
 Xtensa, em \emph{assembly}, salvando/restaurando registradores). No ESP32 isso é
-replicado por núcleo (SMP). O arquivo \texttt{tools/escalonador\_exemplo.c}
-reimplementa essa decisão em C puro, didaticamente.
+replicado por núcleo (SMP).
 
 % =====================================================================
 \section{Linha do tempo de escalonamento (Gantt)}
@@ -983,8 +982,7 @@ função \texttt{RtTasksStart} (linhas 397--411), com cinco \texttt{xTaskCreate}
 ESP-IDF (\texttt{vTaskStartScheduler}, na inicialização do sistema) \emph{antes}
 de \texttt{app\_main} --- por isso não o iniciamos manualmente. \texttt{app\_main}
 (\texttt{main.c}:49) só cria as tarefas ao final, via \texttt{RtTasksStart}
-(\texttt{main.c}:85); a partir daí o escalonador assume. Reimplementação didática
-em C puro do mesmo mecanismo: \texttt{tools/escalonador\_exemplo.c}.
+(\texttt{main.c}:85); a partir daí o escalonador assume.
 
 \subsection*{P2 --- Qual servidor aperiódico é usado? Como funciona, onde está e quem o chama?}
 \textbf{Tipo.} \textbf{Servidor de \emph{polling}} (o mais simples: o orçamento
