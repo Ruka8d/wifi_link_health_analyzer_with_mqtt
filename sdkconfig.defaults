@@ -1,0 +1,31 @@
+# Default Kconfig values applied on the first build (idf.py reconfigure).
+# These can still be changed later via `idf.py menuconfig`.
+
+# 1 kHz tick gives 1 ms resolution, comfortably finer than the shortest
+# task period (20 ms aperiodic server), so vTaskDelayUntil keeps tight timing.
+CONFIG_FREERTOS_HZ=1000
+
+# Enable the SPI Ethernet stack and select the WIZnet W5500 driver.
+CONFIG_ETH_USE_SPI_ETHERNET=y
+CONFIG_ETH_SPI_ETHERNET_W5500=y
+
+# The internal EMAC is not used (no RMII PHY on this board).
+CONFIG_ETH_USE_ESP32_EMAC=n
+
+# Slightly larger main task stack for the boot-time initialization sequence.
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=4096
+
+# Run-time stats do FreeRTOS: habilitam uxTaskGetSystemState e os contadores de
+# tempo por tarefa, usados pelo relatorio de instrumentacao (RT_TRACE_ENABLED).
+# O contador usa o esp_timer (alta resolucao); o overhead em regime e minimo.
+CONFIG_FREERTOS_USE_TRACE_FACILITY=y
+CONFIG_FREERTOS_GENERATE_RUN_TIME_STATS=y
+CONFIG_FREERTOS_RUN_TIME_STATS_USING_ESP_TIMER=y
+
+# Chip de 4 MB + tabela de particoes custom: a imagem ja se aproxima de 1 MB
+# (WiFi + Ethernet/W5500 + TLS + cJSON + instrumentacao), entao a particao da
+# aplicacao vai para 2 MB (ver partitions.csv) para nao estourar.
+CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
+CONFIG_ESPTOOLPY_FLASHSIZE="4MB"
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"

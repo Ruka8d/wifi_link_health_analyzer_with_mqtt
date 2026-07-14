@@ -1,0 +1,9 @@
+# Tabela de particoes custom (chip de 4 MB).
+# A imagem da aplicacao se aproxima de 1 MB (pilha WiFi + Ethernet/W5500 + TLS +
+# cJSON + instrumentacao RTOS), entao a particao 'factory' padrao de 1 MB fica
+# apertada. Aqui ela vai para 2 MB, com folga ampla para evolucao (TCC).
+#
+# Name,     Type, SubType, Offset,   Size
+nvs,        data, nvs,     0x9000,   0x6000
+phy_init,   data, phy,     0xf000,   0x1000
+factory,    app,  factory, 0x10000,  0x200000

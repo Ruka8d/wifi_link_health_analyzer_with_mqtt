@@ -1,0 +1,42 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  host-tests:
+    name: Host unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build & run host unit tests
+        run: make -C test/host run
+
+  static-analysis:
+    name: cppcheck (informational)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install cppcheck
+        run: sudo apt-get update && sudo apt-get install -y cppcheck
+      - name: Run cppcheck
+        continue-on-error: true
+        run: >
+          cppcheck --enable=warning,performance,portability
+          --inline-suppr --suppress=missingInclude --suppress=missingIncludeSystem
+          main/
+
+  firmware-build:
+    name: ESP-IDF build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Provide secrets.h for the build
+        run: cp main/secrets.h.example main/secrets.h
+      - name: Build with ESP-IDF
+        uses: espressif/esp-idf-ci-action@v1
+        with:
+          esp_idf_version: v5.3
+          target: esp32
+          path: '.'

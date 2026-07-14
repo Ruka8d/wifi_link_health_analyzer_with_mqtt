@@ -1,0 +1,1129 @@
+% =====================================================================
+% Documentacao Tecnica UNIFICADA - Analisador de Saude de Enlace WiFi em
+% Tempo Real (ESP32 / FreeRTOS).  Consolida tres documentos anteriores:
+%   - Documentacao Tecnica STR
+%   - Guia do Codigo RTOS
+%   - Aula - Conceitos de RT no projeto
+% sem repetir conceitos, mantendo as explicacoes.
+% Disciplina: Sistemas em Tempo Real (UERGS) - Prof. Celso Maciel da Costa
+% Compilar no Overleaf ou TeX Live (pdflatex 2x para sumario/referencias).
+% =====================================================================
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage[brazil]{babel}
+\usepackage[margin=2.3cm]{geometry}
+\usepackage{indentfirst}
+\usepackage{booktabs}
+\usepackage{longtable}
+\usepackage{amsmath}
+\usepackage{float}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{tikz}
+\usetikzlibrary{positioning, arrows.meta, fit, backgrounds}
+\usepackage{hyperref}
+\hypersetup{hidelinks}
+
+% --- Estilo para listagens de codigo C ------------------------------
+\definecolor{codegray}{gray}{0.95}
+\definecolor{codecmt}{rgb}{0.30,0.55,0.30}
+\definecolor{codekw}{rgb}{0.10,0.10,0.70}
+\lstdefinestyle{c}{
+  language=C, basicstyle=\ttfamily\small, backgroundcolor=\color{codegray},
+  commentstyle=\color{codecmt}, keywordstyle=\color{codekw}\bfseries,
+  breaklines=true, showstringspaces=false, frame=single, framesep=4pt,
+  columns=fullflexible, literate={~}{{$\sim$}}1 {á}{{\'a}}1 {ã}{{\~a}}1
+  {ç}{{\c c}}1 {é}{{\'e}}1 {í}{{\'i}}1 {ó}{{\'o}}1 {ú}{{\'u}}1 {â}{{\^a}}1
+  {ê}{{\^e}}1 {õ}{{\~o}}1 {à}{{\`a}}1
+}
+\lstset{style=c}
+
+\title{\textbf{Analisador de Saúde de Enlace WiFi em Tempo Real}\\[2pt]
+\large Documentação Técnica Unificada --- Firmware ESP32 / FreeRTOS}
+\author{Lucas Cabral da Silveira Sanches\\
+\small Disciplina de Sistemas em Tempo Real (UERGS)\\
+\small Prof. Pós-Doutor Celso Maciel da Costa}
+\date{2026}
+
+\begin{document}
+\maketitle
+
+\noindent\fbox{\parbox{0.97\linewidth}{\small Este documento \textbf{unifica}
+três materiais antigos (Documentação Técnica, Guia do Código e a Aula de
+conceitos), eliminando repetições. Está organizado em quatro blocos:
+\textbf{(I)} a teoria de tempo real e o que se usa do FreeRTOS;
+\textbf{(II)} \emph{o que o sistema analisa} --- o conceito e o cálculo de cada
+métrica; \textbf{(III)} a \emph{arquitetura e o fluxo} do sistema, função a
+função, ligados à teoria; e \textbf{(IV)} operação, ligação física,
+interpretação dos dados e as \emph{pegadinhas}.}}
+
+\tableofcontents
+\newpage
+
+% #####################################################################
+\section{Visão geral}
+
+O firmware implementa um \textbf{analisador de saúde de enlace} sobre o sistema
+operacional de tempo real \textbf{FreeRTOS} (via framework ESP-IDF), executando
+em uma placa \textbf{ESP32}. O sistema mede continuamente métricas das camadas
+\textbf{física} e de \textbf{enlace} de redes WiFi e publica os resultados via
+\textbf{MQTT} para um \emph{dashboard} web.
+
+\paragraph{Por que é um sistema de tempo real.} Há um fluxo contínuo de quadros
+802.11 que precisa ser capturado, analisado e publicado em \textbf{cadência
+fixa}. Se a análise atrasar, a fila enche e há \textbf{perda} (medida em
+\texttt{dropped\_records}). É um sistema \textbf{\emph{soft real-time}}: perder
+um prazo \emph{degrada a qualidade} (perde quadros), não causa catástrofe. A
+correção, aqui, depende do tempo --- não basta a resposta certa, ela precisa
+chegar dentro do prazo.
+
+\subsection{Modos de operação}
+O \textbf{modo} é percorrido em tempo de execução pelo botão, em um ciclo de
+\textbf{três estados} (o LED de modo indica qual está ativo):
+\begin{itemize}
+  \item \textbf{Simulador:} gera quadros sintéticos (RSSI, SNR, tamanho, classe,
+        MAC, IP e erros de FCS aleatórios) --- demonstra todo o sistema sem
+        atividade de rádio. Uplink MQTT pelo WiFi.
+  \item \textbf{Sniffer/WiFi:} coloca o rádio em \textbf{modo promíscuo} e captura
+        quadros 802.11 reais no canal do AP. Uplink MQTT pelo WiFi.
+  \item \textbf{Sniffer/Ethernet:} a captura passa a vir do módulo \textbf{W5500}
+        (Ethernet com fio); o uplink MQTT continua sendo o WiFi. Permite
+        \emph{comparar as perdas do enlace sem fio contra o cabeado}. Se o W5500
+        estiver ausente, o sistema simplesmente não captura por ele.
+\end{itemize}
+
+\subsection{Escopo}
+Ferramenta de análise de enlace para a rede do próprio autor/laboratório. O
+conteúdo (\emph{payload}) dos quadros não é decodificado além do cabeçalho IP
+necessário para ler os endereços.
+
+% #####################################################################
+\part*{Parte I --- Tempo real e o que usamos do FreeRTOS}
+\addcontentsline{toc}{section}{Parte I --- Tempo real e o que usamos do FreeRTOS}
+
+\section{Modelo de tarefas e teoria aplicada}
+
+\subsection{Tarefas, períodos e utilização}
+Cada tarefa periódica $\tau_i$ é caracterizada por um período $T_i$, um deadline
+relativo $D_i$ (aqui \emph{implícito}, $D_i = T_i$), um tempo de computação de
+pior caso $C_i$ (WCET) e uma utilização $U_i = C_i/T_i$. A
+Tabela~\ref{tab:tarefas} resume o conjunto de \textbf{cinco} tarefas.
+
+\begin{table}[H]
+\centering
+\caption{Conjunto de tarefas (deadlines implícitos, $D_i=T_i$).}
+\label{tab:tarefas}
+\begin{tabular}{@{}lrrl@{}}
+\toprule
+Tarefa (\texttt{rt\_tasks.c}) & $T_i$ (ms) & Prioridade & Papel \\
+\midrule
+\texttt{AperiodicServerTask} & 20 (orç. 5) & máxima & servidor de \emph{polling} do botão \\
+\texttt{AcquisitionTask}     & 50  & alta        & produz quadros (simulador) \\
+\texttt{AnalysisTask}        & 50  & média-alta  & drena a fila + mede o WCET \\
+\texttt{MqttTask}            & 200 & média-baixa & publica JSON \\
+\texttt{DisplayTask}         & 500 & mínima      & LEDs + log \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Escalonamento de prioridade fixa: RM e DM}
+Sob prioridades \textbf{fixas}, o escalonador sempre executa a tarefa pronta de
+maior prioridade (preemptivo). Há dois critérios clássicos:
+\begin{itemize}
+  \item \textbf{Rate Monotonic (RM):} prioridade pelo \textbf{período} (menor $T$
+        $\to$ maior prioridade). Ótimo para $D=T$.
+  \item \textbf{Deadline Monotonic (DM):} prioridade pelo \textbf{deadline} (menor
+        $D$ $\to$ maior prioridade). Ótimo para $D \le T$ (mais geral).
+\end{itemize}
+O rodízio \emph{round-robin} (fatiamento de tempo, \texttt{configUSE\_TIME\_SLICING},
+mencionado na documentação do FreeRTOS) só se aplica \textbf{entre tarefas de mesma
+prioridade}; como aqui cada tarefa recebe prioridade \textbf{distinta} (DM), esse
+rodízio nunca ocorre --- a ordem DM sozinha determina a execução. Ou seja, DM é o
+\emph{critério de atribuição de prioridades}, não o escalonador.
+\textbf{Neste projeto usa-se DM.} Como $D_i = T_i$, o \textbf{DM coincide com o
+RM}: a tarefa de menor período recebe a maior prioridade. A alternativa de
+\emph{prioridade dinâmica} seria o \textbf{EDF} (\emph{Earliest Deadline First},
+roda sempre o deadline mais próximo, escalonável sse $U\le 1$ para $D=T$); ele
+usa melhor a CPU, mas é menos previsível sob sobrecarga --- por isso optou-se por
+prioridade fixa (simplicidade, previsibilidade, analisabilidade).
+
+\subsection{Análise de escalonabilidade}
+\label{sec:escalon}
+A utilização total é $U = \sum_i U_i$. Com estimativas conservadoras de $C_i$:
+
+\begin{table}[H]
+\centering
+\caption{Estimativa de utilização (valores conservadores).}
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+Tarefa & $C_i$ (ms) & $T_i$ (ms) & $U_i$ \\
+\midrule
+Servidor aperiódico & 5{,}0 (orçamento) & 20 & 0{,}250 \\
+Aquisição & 0{,}2 & 50 & 0{,}004 \\
+Análise & 1{,}0 & 50 & 0{,}020 \\
+MQTT & 10{,}0 & 200 & 0{,}050 \\
+Display & 1{,}0 & 500 & 0{,}002 \\
+\midrule
+\textbf{Total} & & & \textbf{0{,}326} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+O limite suficiente de Liu \& Layland para $n$ tarefas de prioridade fixa é
+\[
+U_{lub}(n) = n\left(2^{1/n}-1\right), \qquad U_{lub}(5) \approx 0{,}743 .
+\]
+Como $U \approx 0{,}326 < 0{,}743$, a \textbf{condição suficiente} é satisfeita e
+o conjunto é escalonável sob DM, com folga ampla. Para um teste \emph{exato} usa-se
+a análise de tempo de resposta,
+$R_i = C_i + \sum_{j \in hp(i)} \lceil R_i/T_j \rceil C_j$, escalonável se
+$R_i \le D_i$.
+
+\subsection{WCET --- conceito e medição}
+\label{sec:wcet}
+O \textbf{WCET} (\emph{Worst-Case Execution Time}) é o parâmetro $C_i$ da análise.
+Obtê-lo com exatidão é difícil (caminhos de execução, \emph{caches},
+\emph{pipelines}). Aqui adota-se a abordagem \textbf{empírica (por medição)}: a
+\texttt{AnalysisTask} cronometra o próprio trabalho a cada ciclo e guarda o
+máximo observado (Seção~\ref{sec:func-wcet}). Além disso, o \textbf{trabalho por
+ciclo é limitado} (no máximo \texttt{MAX\_FRAMES\_PER\_ANALYSIS\_CYCLE}$=32$
+quadros): isso \textbf{limita superiormente} o WCET independentemente de rajadas
+de RF --- o excesso fica na fila para o próximo ciclo.
+
+\subsection{Memória e determinismo}
+A previsibilidade temporal depende também da \textbf{memória}. O FreeRTOS usa,
+por padrão, o \texttt{heap\_4} (com coalescência de blocos livres), mas alocações
+dinâmicas frequentes ainda causam \textbf{fragmentação} e tempos variáveis. Neste
+projeto, \textbf{toda} a memória dinâmica é alocada \textbf{na inicialização}
+(tarefas, fila, mutex, clientes); o laço permanente \textbf{não faz}
+\texttt{malloc}/\texttt{free}, evitando \emph{jitter} de alocação. As estruturas
+são \textbf{limitadas} (fila de 64, tabela de 32 dispositivos) --- troca-se
+capacidade ilimitada por determinismo. Evolução natural: alocação estática
+(\texttt{xTaskCreateStatic}, \texttt{xQueueCreateStatic}).
+
+\subsection{Inversão de prioridade e herança}
+\label{sec:inversao}
+\textbf{Inversão de prioridade:} uma tarefa de alta prioridade fica bloqueada
+esperando um recurso que uma de baixa detém, e tarefas \emph{médias} preemptam a
+baixa, atrasando a alta. \textbf{Herança de prioridade:} o dono do recurso herda
+temporariamente a prioridade do bloqueado mais prioritário, limitando a duração
+da inversão. Aqui isso vem \emph{de graça}: usa-se o \textbf{mutex do FreeRTOS}
+(Seção~\ref{sec:mutex}), que \textbf{já implementa herança de prioridade}.
+
+% =====================================================================
+\section{O que usamos do FreeRTOS (explícito)}
+\label{sec:freertos-uso}
+
+\noindent\fbox{\parbox{0.97\linewidth}{\textbf{Ponto que confunde:} \emph{não
+existe um ``escalonador'' escrito neste projeto.} O escalonador é o
+\textbf{próprio FreeRTOS} (preemptivo, de prioridade fixa, \emph{multicore}). O
+que \emph{nós} fazemos é (1) definir as \textbf{prioridades}
+(\texttt{app\_config.h}) e (2) \textbf{criar as tarefas} (\texttt{RtTasksStart}).
+A Seção~\ref{sec:kernel} mostra \emph{onde no kernel} a decisão acontece.}}
+
+\medskip
+O que efetivamente se usa do FreeRTOS:
+\begin{itemize}
+  \item \textbf{Escalonador} preemptivo de \textbf{prioridade fixa},
+        \emph{multicore (SMP)} --- dois núcleos. Critério das prioridades: DM.
+  \item \textbf{Tarefas (threads):} \texttt{xTaskCreate} --- 5 nossas, mais as
+        internas (WiFi, MQTT, \texttt{esp\_timer}, \texttt{ipc} por núcleo,
+        \texttt{idle}).
+  \item \textbf{Mutex:} \texttt{xSemaphoreCreateMutex} --- \textbf{1}, em
+        \texttt{network\_stats}, com herança de prioridade.
+  \item \textbf{Fila:} \texttt{xQueueCreate}/\texttt{xQueueSend}/\texttt{xQueueReceive}
+        --- \textbf{1} fila limitada (\texttt{frame\_queue}), \textbf{não-bloqueante}.
+  \item \textbf{Temporização:} \texttt{vTaskDelayUntil} + \texttt{pdMS\_TO\_TICKS};
+        \emph{tick} de 1\,ms (\texttt{CONFIG\_FREERTOS\_HZ=1000}).
+  \item \textbf{Run-time stats:} \texttt{uxTaskGetSystemState} (CPU e pilha por tarefa).
+  \item \textbf{ISR de GPIO:} \texttt{gpio\_install\_isr\_service} +
+        \texttt{gpio\_isr\_handler\_add} (botão).
+\end{itemize}
+\textbf{Não} se usa: semáforos contadores/binários ``à parte'', \emph{event
+groups}, \emph{stream/message buffers}, \emph{software timers} nem \emph{task
+notifications}. A sincronização se resume a \textbf{1 fila + 1 mutex}.
+
+\subsection{Multithreading: sim, e onde}
+Cada tarefa do FreeRTOS é uma \textbf{thread} (fluxo de execução com pilha
+própria). O sistema é multithread: as \textbf{5 threads} de
+\texttt{rt\_tasks.c}; as \textbf{threads internas} do ESP-IDF (WiFi, esp-mqtt,
+\texttt{esp\_timer}, \texttt{ipc}, \texttt{idle}); e \textbf{contextos
+assíncronos} (ISR do botão; \emph{callback} promíscuo do WiFi; \emph{callback} de
+RX do W5500). Como o ESP32 tem \textbf{2 núcleos (SMP)}, há \emph{paralelismo
+real}. Threads compartilham memória --- por isso \texttt{g\_stats} precisa de
+mutex, e \texttt{g\_mode}/\texttt{g\_button\_pressed} são \texttt{volatile} de
+\textbf{escritor único} (servidor/ISR escrevem, os demais leem).
+
+\subsection{Mutex: onde e por quê}
+\label{sec:mutex}
+\textbf{Um} mutex, em \texttt{network\_stats.c} (criado em \texttt{NetworkStatsInit}
+com \texttt{xSemaphoreCreateMutex}). Protege \texttt{g\_stats}, escrito pela
+thread de análise e lido pelas de MQTT/display. Toda função pública do módulo faz:
+\begin{lstlisting}
+xSemaphoreTake(g_mutex, portMAX_DELAY);   // entra na regiao critica
+// ... atualiza/le g_stats ...
+xSemaphoreGive(g_mutex);                    // sai
+\end{lstlisting}
+O mutex do FreeRTOS implementa \textbf{herança de prioridade} (Seção~\ref{sec:inversao}).
+
+\subsection{Semáforos}
+O \textbf{mutex \emph{é} um semáforo} (binário, com dono e herança) --- é o único
+uso \emph{direto}. A \textbf{fila} usa semáforos \emph{internamente}, mas nós
+acessamos a API de fila. Não há semáforos contadores/binários separados.
+
+\subsection{Servidor aperiódico (\emph{polling server})}
+\label{sec:aperiodico}
+O botão é \textbf{aperiódico} (chega em instantes imprevisíveis). Para tratá-lo
+sem ameaçar os deadlines das periódicas, usa-se um \textbf{servidor de polling}:
+uma tarefa periódica de \textbf{alta prioridade} (20\,ms) que, por período,
+recarrega um \textbf{orçamento} (5\,ms) e atende a requisição pendente até
+consumi-lo. A ISR apenas \emph{sinaliza} (com \emph{debounce}); o trabalho roda
+no servidor. Isso limita a interferência sobre as periódicas (entra na conta como
+$C=5$\,ms, $T=20$\,ms) e dá latência de pior caso de um período mais o tratador.
+\begin{lstlisting}
+const TickType_t period = pdMS_TO_TICKS(APERIODIC_SERVER_PERIOD_MS); // 20 ms
+for (;;) {
+  vTaskDelayUntil(&last_wake, period);
+  int32_t budget_us = APERIODIC_SERVER_BUDGET_MS * 1000;   // recarrega 5 ms
+  while (g_button_pressed && budget_us > 0) {              // atende ate o orcamento
+    g_button_pressed = false;
+    int64_t start_us = esp_timer_get_time();
+    HandleButtonPress();
+    budget_us -= (int32_t)(esp_timer_get_time() - start_us);
+  }
+}
+\end{lstlisting}
+O orçamento não usado é \textbf{descartado} --- é o que define um \emph{polling
+server} (o mais simples). Um \emph{deferrable server} preservaria o orçamento ao
+longo do período; um \emph{sporadic server} o reporia de forma fragmentada,
+melhorando a utilização. O \emph{polling} foi escolhido por ser suficiente para
+um evento raro (toque de botão).
+
+\subsection{Periodicidade sem \emph{drift} (\texttt{vTaskDelayUntil})}
+Todas as tarefas periódicas usam \texttt{vTaskDelayUntil}, que bloqueia até
+\texttt{last\_wake + period} e calcula o \textbf{próximo} despertar a partir do
+\textbf{anterior}, não do instante em que o trabalho terminou. Isso elimina o
+desvio cumulativo (\emph{drift}) que ocorreria com \texttt{vTaskDelay}.
+
+\subsection{O escalonador do FreeRTOS: onde está}
+\label{sec:kernel}
+A decisão ``qual tarefa roda agora'' é código do \textbf{kernel}, fora do nosso
+\texttt{main/}, em \texttt{components/freertos/FreeRTOS-Kernel/tasks.c}. São três
+engrenagens: \textbf{(1) o tick} (timer de HW a 1\,ms chama
+\texttt{xTaskIncrementTick}, que desbloqueia tarefas cujo \texttt{vTaskDelayUntil}
+venceu e pede troca de contexto se uma de maior prioridade ficou pronta);
+\textbf{(2) a decisão} (\texttt{vTaskSwitchContext} $\to$
+\texttt{taskSELECT\_HIGHEST\_PRIORITY\_TASK}, que pega a lista de prontas de maior
+prioridade via um mapa de bits); \textbf{(3) a troca de contexto} (no \emph{port}
+Xtensa, em \emph{assembly}, salvando/restaurando registradores). No ESP32 isso é
+replicado por núcleo (SMP). O arquivo \texttt{tools/escalonador\_exemplo.c}
+reimplementa essa decisão em C puro, didaticamente.
+
+% =====================================================================
+\section{Linha do tempo de escalonamento (Gantt)}
+A Figura~\ref{fig:gantt} ilustra a execução preemptiva na janela 0--200\,ms. As
+larguras estão \emph{fora de escala}; o que importa é o padrão de ativação
+periódica e a ordem de prioridades: o servidor (20\,ms) preempta as demais; a
+aquisição precede a análise; MQTT a cada 200\,ms; display a cada 500\,ms (só uma
+vez nesta janela).
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[xscale=0.052, yscale=0.85]
+  \foreach \t in {0,20,...,200} \draw[gray!25] (\t,0) -- (\t,5.2);
+  \foreach \t in {0,50,100,150,200} {
+    \draw (\t,0) -- (\t,-0.18);
+    \node[below, scale=0.8] at (\t,-0.18) {\t};
+  }
+  \node[below, scale=0.8] at (210,-0.18) {ms};
+  \foreach \t in {0,20,...,200}
+    \filldraw[fill=red!30, draw=red!70] (\t,4.6) rectangle ({\t+3},5.1);
+  \foreach \t in {0,50,...,200}
+    \filldraw[fill=green!30, draw=green!70] (\t,3.6) rectangle ({\t+4},4.1);
+  \foreach \t in {0,50,...,200}
+    \filldraw[fill=blue!25, draw=blue!70] ({\t+4},2.6) rectangle ({\t+9},3.1);
+  \foreach \t in {0,200}
+    \filldraw[fill=orange!35, draw=orange!80] (\t,1.6) rectangle ({\t+8},2.1);
+  \filldraw[fill=violet!30, draw=violet!70] (0,0.6) rectangle (5,1.1);
+  \node[right, scale=0.8] at (212,4.85) {Servidor (20 ms)};
+  \node[right, scale=0.8] at (212,3.85) {Aquisição (50 ms)};
+  \node[right, scale=0.8] at (212,2.85) {Análise (50 ms)};
+  \node[right, scale=0.8] at (212,1.85) {MQTT (200 ms)};
+  \node[right, scale=0.8] at (212,0.85) {Display (500 ms)};
+\end{tikzpicture}
+\caption{Gantt ilustrativo das ativações periódicas (larguras fora de escala).}
+\label{fig:gantt}
+\end{figure}
+
+% #####################################################################
+\part*{Parte II --- O que o sistema analisa: conceito e cálculo}
+\addcontentsline{toc}{section}{Parte II --- O que o sistema analisa}
+
+\section{Da captura ao número}
+Cada quadro capturado vira um \texttt{FrameRecord} com campos de \textbf{PHY}
+(rádio) e de \textbf{enlace} (endereços). A \texttt{AnalysisTask} repassa cada
+registro a \texttt{NetworkStatsRecordFrame}, que atualiza os agregados
+(\texttt{LinkStats}). Esta seção explica \emph{o que é} e \emph{como se calcula}
+cada grandeza.
+
+\subsection{Modo promíscuo: o que é e como se comporta}
+\label{sec:promiscuo}
+Em operação normal, o rádio WiFi entrega à pilha apenas os quadros endereçados a
+ele. No \textbf{modo promíscuo} (\emph{monitor}), o ESP32 entrega \textbf{todos}
+os quadros que o rádio consegue demodular \textbf{no canal sintonizado}, com um
+bloco de metadados de PHY por quadro. Configura-se um \textbf{filtro}
+(\texttt{esp\_wifi\_set\_promiscuous\_filter}) para gerência, controle, dados e
+\texttt{FCSFAIL}, e registra-se um \emph{callback} (\texttt{PromiscuousRxCb}).
+\textbf{Como se comporta na prática:}
+\begin{itemize}
+  \item Captura \textbf{só o canal atual} (\texttt{SNIFFER\_FIXED\_CHANNEL}, ou o
+        canal do AP quando associado). Não há \emph{channel hopping}.
+  \item Predominam quadros de \textbf{gerência} (\emph{beacons}, $\approx$10/s por
+        AP). Em ar real a taxa típica fica em dezenas de quadros/s.
+  \item Quadros de \textbf{controle} (\texttt{ctrl}) quase sempre aparecem em
+        \textbf{zero}: o modo promíscuo do ESP32 normalmente \emph{não} os entrega
+        (Seção~\ref{sec:pegadinhas}).
+  \item O \textbf{payload} de redes WPA2 está \textbf{cifrado} --- capturam-se os
+        cabeçalhos de PHY/enlace, mas não os IPs (Seção~\ref{sec:ip}).
+\end{itemize}
+
+\subsection{RSSI (intensidade de sinal recebido)}
+\textbf{Conceito:} potência do sinal recebido, em \textbf{dBm} (escala
+logarítmica, negativa). Mais próximo de zero = mais forte; mais negativo = mais
+fraco. Ex.: $-22$\,dBm = transmissor muito próximo; $-90$\,dBm = no limite do
+ruído. \textbf{De onde vem:} é lido \emph{diretamente} do bloco de controle de
+rádio do quadro, \texttt{rx\_ctrl.rssi} --- o \emph{front-end} do rádio o estima
+durante a recepção; não há cálculo nosso. Agrega-se em mínimo, máximo e média.
+
+\subsection{Piso de ruído (\emph{noise floor})}
+\textbf{Conceito:} nível de ruído de fundo do canal, em \textbf{dBm} (tipicamente
+$\approx -95$). É a ``linha de base'' sobre a qual o sinal precisa se destacar.
+\textbf{De onde vem:} \texttt{rx\_ctrl.noise\_floor}, também estimado pelo rádio
+por quadro. Agrega-se em \textbf{média}.
+
+\subsection{SNR (relação sinal-ruído) --- o cálculo}
+\textbf{Conceito:} quão acima do ruído está o sinal. \textbf{Cálculo}, por quadro:
+\[
+\mathrm{SNR} \;=\; \mathrm{RSSI} \;-\; \text{piso de ruído} \quad [\mathrm{dB}].
+\]
+No código: \texttt{record.snr = rx->rssi - rx->noise\_floor}. Ex.: RSSI $-60$ e
+ruído $-95$ $\Rightarrow$ SNR $=35$\,dB (enlace saudável). \textbf{Leitura
+correta:} a \textbf{média} de SNR é a grandeza útil; os \textbf{extremos}
+(\texttt{snr\_min}/\texttt{snr\_max}) são \emph{artefatos de PHY} --- como o piso
+de ruído por quadro é ruidoso, um quadro isolado pode dar um SNR
+absurdamente alto ou baixo. \textbf{Não} leia os extremos como SNR real.
+
+\subsection{Classe do quadro (gerência / controle / dados)}
+\textbf{Conceito:} a função do quadro 802.11. O ESP-IDF entrega o tipo no
+\emph{callback} (\texttt{wifi\_promiscuous\_pkt\_type\_t}); o \texttt{FrameClass}
+do projeto \textbf{espelha} esse enum (mgmt=0, ctrl=1, data=2, misc=3), então o
+\emph{callback} faz um \emph{cast} direto. Conta-se um acumulado por classe
+(\texttt{mgmt\_frames}, \texttt{ctrl\_frames}, \texttt{data\_frames}).
+
+\subsection{FCS e taxa de erro}
+\textbf{Conceito:} o \emph{Frame Check Sequence} é o CRC de 32 bits ao fim do
+quadro 802.11. Um FCS inválido indica \textbf{corrupção no ar} (colisão,
+interferência, sinal fraco). \textbf{Como se detecta:} o rádio reporta o estado
+de recepção em \texttt{rx\_ctrl.rx\_state}; o projeto marca
+\texttt{fcs\_error = (rx->rx\_state != 0)}. \textbf{Cálculo da taxa:}
+\[
+\text{taxa de FCS (\%)} \;=\; 100 \cdot \frac{\texttt{fcs\_errors}}{\texttt{total\_frames}} .
+\]
+Acima de \texttt{FCS\_ERROR\_BLINK\_THRESHOLD\_PERCENT} ($5\%$) o LED azul pisca.
+\emph{Observação:} não se ``injeta FCS ruim'' no ar --- o FCS é calculado em
+\emph{hardware} na transmissão; erros reais vêm de corrupção. (O módulo
+didático \texttt{fault\_injector}, \emph{desligado por padrão}, fabrica quadros
+com \texttt{fcs\_error} \emph{em software}, só para exercitar o pipeline.)
+
+\subsection{Quadros por segundo (janela móvel) --- o cálculo}
+\textbf{Conceito:} taxa \emph{instantânea} de quadros (não cumulativa).
+\textbf{Cálculo:} conta-se os quadros numa \textbf{janela de} $\sim$1\,s; ao
+fechar a janela:
+\[
+\text{fps} \;=\; \frac{N_{\text{janela}} \cdot 10^{6}}{\Delta t_{\mu s}},
+\qquad \text{quando } \Delta t \ge 1\,\text{s},
+\]
+e reinicia-se a janela. Usa-se \texttt{esp\_timer\_get\_time()} (microssegundos)
+para $\Delta t$.
+
+\subsection{Médias incrementais (RSSI, SNR, ruído, tamanho) --- a fórmula}
+Para não guardar todo o histórico, as médias são \textbf{incrementais e
+numericamente estáveis}:
+\[
+\bar{x}_n \;=\; \bar{x}_{n-1} \;+\; \frac{x_n - \bar{x}_{n-1}}{n},
+\]
+onde $n=\texttt{total\_frames}$. No código:
+\texttt{g\_stats.rssi\_avg += (frame->rssi - g\_stats.rssi\_avg) / n;} (idem para
+SNR, piso de ruído e tamanho médio). Os mínimos/máximos são por comparação direta.
+
+\subsection{MAC do transmissor --- como se obtém}
+\label{sec:mac}
+\textbf{Conceito:} o endereço físico de quem transmitiu o quadro. \textbf{No
+WiFi:} o cabeçalho 802.11 tem três/quatro endereços; o \textbf{transmissor é o
+\emph{Address 2}}, no \textbf{\emph{offset} 10} do quadro (após \emph{Frame
+Control} 2\,B, \emph{Duration} 2\,B e \emph{Address 1} 6\,B). No código:
+\texttt{memcpy(rec->tx\_mac, p + 10, 6)}, com verificação de tamanho. Pode ser o
+\textbf{BSSID} do AP (em \emph{beacons}). \textbf{Na Ethernet (W5500):} o MAC de
+origem está no \emph{offset} 6 do quadro Ethernet.
+
+\subsection{IP de origem/destino --- como se obtém (e por que some no WPA2)}
+\label{sec:ip}
+\textbf{Só para quadros de dados não cifrados.} Após o cabeçalho 802.11
+(\texttt{hdr}, tipicamente 24\,B), espera-se o encapsulamento \textbf{LLC/SNAP}
+(bytes \texttt{AA AA 03}\dots) e, no \emph{ethertype}, o valor \texttt{0x0800}
+(IPv4). Daí lê-se o cabeçalho IP:
+\begin{lstlisting}
+rec->src_ip = (ip[12]<<24)|(ip[13]<<16)|(ip[14]<<8)|ip[15];  // origem
+rec->dst_ip = (ip[16]<<24)|(ip[17]<<16)|(ip[18]<<8)|ip[19];  // destino
+\end{lstlisting}
+Todas as leituras são \textbf{limitadas pelo tamanho capturado}; o payload não é
+decodificado além do cabeçalho IP. \textbf{Por que somem no WPA2:} em redes
+cifradas, o payload (incluindo o cabeçalho IP) está \textbf{criptografado} ---
+os bytes lidos não são um IP válido, então \texttt{last\_src\_ip}/\texttt{dst\_ip}
+ficam \texttt{"-"}. IPs só aparecem em redes \textbf{abertas} (ou na leitura
+cabeada, abaixo).
+
+\subsection{Dispositivos distintos (tabela limitada)}
+Mantém-se uma \textbf{tabela de tamanho fixo} (\texttt{DEVICE\_TABLE\_SIZE}$=32$)
+de MACs transmissores distintos; \texttt{unique\_devices} é a contagem. O valor
+$32$ indica \textbf{saturação} ($\ge 32$ dispositivos) --- limite \emph{proposital}
+para determinismo. Em paralelo, uma \textbf{lista detalhada} de até
+\texttt{DEVICE\_LIST\_SIZE}$=5$ dispositivos guarda, por MAC, a contagem de
+quadros, o último RSSI e o último par de IPs.
+
+\subsection{Leitura cabeada (W5500): o que muda e por que não há ruído}
+\label{sec:cabeado}
+No modo \textbf{Sniffer/Ethernet}, a captura vem do W5500 (\emph{redirecionando a
+entrada L2} para um \emph{callback}, em vez da pilha TCP/IP). As diferenças em
+relação ao WiFi explicam-se pela \textbf{física}:
+\begin{itemize}
+  \item \textbf{Sem RSSI, sem piso de ruído, sem SNR, sem FCS de RF.} A Ethernet é
+        um meio \textbf{guiado} (par trançado): não há ``intensidade de sinal''
+        nem ``ruído de canal'' como no rádio. Não há demodulação sujeita a
+        interferência --- por isso \emph{não há os ruídos} que o WiFi mostra. Os
+        campos de PHY de RF ficam neutros/ausentes.
+  \item \textbf{IPs visíveis.} O tráfego Ethernet de uma rede comum \textbf{não é
+        cifrado} no enlace, então o cabeçalho IP é legível (origem/destino
+        aparecem) --- o oposto do WiFi WPA2.
+  \item \textbf{O que se vê depende do switch.} Numa rede \textbf{comutada} (ex.:
+        TP-Link sem espelhamento de porta), o W5500 só recebe \emph{broadcast},
+        \emph{multicast} e o que é destinado a ele --- não todo o tráfego.
+\end{itemize}
+\textbf{Para que serve a comparação:} colocar o \emph{mesmo} pipeline sobre um
+enlace sem fio (ruidoso, com FCS) e sobre um cabeado (limpo, com IPs) evidencia
+\emph{a diferença de perdas} entre os dois meios.
+
+% #####################################################################
+\part*{Parte III --- Arquitetura, fluxo e funções}
+\addcontentsline{toc}{section}{Parte III --- Arquitetura, fluxo e funções}
+
+\section{Diagrama de blocos e fluxo}
+A Figura~\ref{fig:blocos} mostra o fluxo de \textbf{controle} (quem chama quem,
+tracejado) e o de \textbf{dados} (quadros e estatísticas, cheio).
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[
+  font=\small,
+  block/.style={rectangle, draw, rounded corners, align=center,
+                minimum height=8mm, minimum width=26mm, fill=blue!5},
+  src/.style={block, fill=green!8},
+  sink/.style={block, fill=orange!10},
+  isr/.style={block, fill=red!8},
+  data/.style={-{Stealth[length=2mm]}, thick},
+  ctrl/.style={-{Stealth[length=2mm]}, dashed},
+  node distance=7mm and 12mm,
+]
+\node[block] (main) {\texttt{app\_main}};
+\node[isr, below=of main] (isr) {Botão ISR\\(debounce)};
+\node[block, below=of isr] (srv) {Servidor Aperiódico\\(polling, prio. máx.)};
+\node[src, right=28mm of main] (acq) {Acquisition Task\\(simulador)};
+\node[src, below=of acq] (wifi) {Sniffer WiFi/W5500\\(callback)};
+\node[block, below=of wifi] (queue) {Frame Queue\\(buffer limitado)};
+\node[block, below=of queue] (ana) {Analysis Task\\(+ WCET)};
+\node[block, right=of ana] (stats) {Network Stats\\(mutex)};
+\node[block, below=of ana] (mqttt) {MQTT Task};
+\node[sink, right=of mqttt] (pub) {MQTT Publisher\\(JSON)};
+\node[sink, below=of mqttt] (disp) {Display Task\\(LEDs/log)};
+\node[sink, right=of pub] (broker) {Broker MQTT\\+ Dashboard};
+\draw[ctrl] (main) -- (srv.west|-main) -- (srv);
+\draw[ctrl] (main) -- (acq);
+\draw[ctrl] (isr) -- (srv);
+\draw[ctrl] (srv) -- node[left,font=\scriptsize]{modo} (wifi);
+\draw[data] (acq) -- (queue);
+\draw[data] (wifi) -- (queue);
+\draw[data] (queue) -- (ana);
+\draw[data] (ana) -- (stats);
+\draw[data] (stats.south) |- (mqttt.east);
+\draw[data] (stats.south) |- (disp.east);
+\draw[data] (mqttt) -- (pub);
+\draw[data] (pub) -- (broker);
+\begin{scope}[on background layer]
+  \node[draw, dotted, rounded corners, fit=(acq)(wifi),
+        label=above:{Produtores}] {};
+\end{scope}
+\end{tikzpicture}
+\caption{Fluxo de controle (tracejado) e de dados (cheio) entre os módulos.}
+\label{fig:blocos}
+\end{figure}
+
+\paragraph{O pipeline, em uma frase.} Produtores (\texttt{frame\_simulator} ou os
+\emph{callbacks} de \texttt{wifi\_manager}/\texttt{ethernet\_link}) $\to$
+\texttt{frame\_queue} (push \textbf{não-bloqueante}, descarte contabilizado) $\to$
+\texttt{AnalysisTask} (dreno \textbf{limitado}) $\to$ \texttt{network\_stats}
+(sob mutex) $\to$ \texttt{MqttTask} (JSON) $\to$ broker/dashboard.
+
+\subsection{Hierarquia de módulos}
+Um par \texttt{.h}/\texttt{.c} por responsabilidade (Tabela~\ref{tab:modulos}).
+
+\begin{longtable}{@{}p{3.2cm}p{11.5cm}@{}}
+\caption{Mapa de módulos.}\label{tab:modulos}\\
+\toprule
+\textbf{Módulo} & \textbf{Responsabilidade} \\
+\midrule
+\endfirsthead
+\toprule \textbf{Módulo} & \textbf{Responsabilidade} \\ \midrule \endhead
+\texttt{app\_config.h} & Única fonte de \emph{tuning}: pinos, períodos, prioridades, pilhas, limites, flags. \\
+\texttt{app\_types.h} & Tipos: \texttt{SystemMode}, \texttt{FrameClass}, \texttt{FrameRecord}, \texttt{LinkStats}, \texttt{DeviceInfo}. \\
+\texttt{frame\_queue} & Fila limitada de metadados + contador de descartes. \\
+\texttt{frame\_simulator} & Quadros sintéticos (modo Simulador). \\
+\texttt{fault\_injector} & Injeção didática de quadros com FCS inválido (desligada por padrão). \\
+\texttt{wifi\_manager} & Driver WiFi: STA opcional + captura promíscua (PHY/MAC/IP). \\
+\texttt{ethernet\_link} & Sniffer cabeado via W5500 (opcional). \\
+\texttt{network\_stats} & Agregados protegidos por mutex. \\
+\texttt{mqtt\_publisher} & Cliente MQTT (TLS) + serialização JSON. \\
+\texttt{rt\_tasks} & Servidor aperiódico, tarefas periódicas, botão, LEDs, estado de modo. \\
+\texttt{main.c} & \texttt{app\_main}: orquestra a inicialização. \\
+\bottomrule
+\end{longtable}
+
+\subsection{Ordem de inicialização (\texttt{app\_main})}
+A init segue uma \textbf{ordem fixa de dependências}; a \textbf{última} chamada
+cria as tarefas --- a partir daí o escalonador assume.
+\begin{lstlisting}
+app_main()                       // main.c - orquestra a init
+  |- InitNvs / netif / event loop
+  |- NetworkStatsInit / FrameQueueInit
+  |- gpio_install_isr_service     // servico de ISR (antes do W5500 e do botao)
+  |- WifiManagerInit / EthernetLinkInit   // W5500 best-effort
+  |- MqttPublisherInit
+  '- RtTasksStart()               // rt_tasks.c - CRIA AS TAREFAS <= o "escalonador"
+\end{lstlisting}
+
+\section{Explicação de cada função (ligada à teoria)}
+Visão função a função, por módulo. Threads = funções passadas a
+\texttt{xTaskCreate}; ISR/\emph{callback} = contexto assíncrono. As referências
+``($\to$ Seç.)'' ligam à teoria da Parte~I/II.
+
+\subsection{\texttt{main.c}}
+\begin{itemize}
+  \item \texttt{app\_main} --- ponto de entrada; inicializa na ordem acima e cria
+        as tarefas (\texttt{RtTasksStart}). Toda alocação ocorre aqui
+        ($\to$ Memória e determinismo).
+  \item \texttt{InitNvs} --- inicializa o NVS (exigido pelo WiFi), recriando-o se
+        corrompido/incompatível.
+\end{itemize}
+
+\subsection{\texttt{frame\_queue} (produtor$\to$consumidor)}
+\begin{itemize}
+  \item \texttt{FrameQueueInit} --- cria a fila FreeRTOS de \texttt{FrameRecord}.
+  \item \texttt{FrameQueuePush} --- enfileira \textbf{sem bloquear}
+        (\texttt{xQueueSend(...,0)}); em fila cheia, \texttt{g\_dropped++} e
+        retorna falso ($\to$ defesa de tempo real contra rajada).
+  \item \texttt{FrameQueuePop} --- desenfileira sem bloquear.
+  \item \texttt{FrameQueueDroppedCount} --- total descartado por sobrecarga
+        (\texttt{dropped\_records}).
+\end{itemize}
+
+\subsection{\texttt{frame\_simulator} (modo Simulador)}
+\begin{itemize}
+  \item \texttt{FrameSimulatorGenerate} --- monta um \texttt{FrameRecord} plausível
+        (RSSI/ruído/SNR coerentes, tamanho, classe, MAC de uma pequena população,
+        IP em parte dos dados, FCS ocasional), via \texttt{esp\_random()}.
+  \item \texttt{PickFrameClass} (estática) --- sorteia a classe com distribuição
+        plausível.
+\end{itemize}
+
+\subsection{\texttt{wifi\_manager} (rádio e captura WiFi)}
+\begin{itemize}
+  \item \texttt{WifiManagerInit(bool connect\_sta)} --- sobe o driver WiFi; se
+        \texttt{connect\_sta}, cria a \emph{netif} STA, registra \emph{handlers} e
+        associa ao AP; senão, modo \texttt{NULL} em canal fixo. Sempre instala o
+        filtro/\emph{callback} promíscuos (captura inicia desligada).
+  \item \texttt{WifiManagerSetSnifferEnabled(bool)} --- liga/desliga a captura
+        promíscua ($\to$ Seç.~\ref{sec:promiscuo}).
+  \item \texttt{PromiscuousRxCb} (\emph{callback}) --- por quadro: lê RSSI, piso de
+        ruído, canal, tamanho, \texttt{rx\_state} (FCS); calcula o SNR; classifica;
+        chama \texttt{ParseAddresses}; monta o \texttt{FrameRecord} e enfileira.
+        Roda na \textbf{thread do WiFi} ($\to$ multithreading).
+  \item \texttt{ParseAddresses} (estática) --- extrai o MAC (Address 2) e, em dados
+        com LLC/SNAP+IPv4, os IPs, com verificação de limites
+        ($\to$ Seç.~\ref{sec:mac},~\ref{sec:ip}).
+  \item \texttt{SetupPromiscuous} (estática) --- configura filtro e \emph{callback}.
+  \item \texttt{WifiEventHandler} / \texttt{IpEventHandler} (\emph{callbacks}) ---
+        conexão/reconexão STA e obtenção de IP.
+  \item \texttt{WifiManagerGetChannel} / \texttt{...HasIp} / \texttt{...GetNetif} /
+        \texttt{...GetMac} / \texttt{...GetIpStr} --- consultas de estado e
+        identidade (MAC/IP do nó).
+\end{itemize}
+
+\subsection{\texttt{ethernet\_link} (sniffer cabeado W5500)}
+\begin{itemize}
+  \item \texttt{EthernetLinkInit} --- sobe SPI + MAC/PHY do W5500, define um MAC
+        real, \textbf{redireciona a entrada L2} para captura e inicia.
+        \textbf{Best-effort}: não aborta o \emph{boot} se o módulo faltar.
+  \item \texttt{EthCaptureInput} (\emph{callback}) --- por quadro Ethernet, extrai
+        MAC de origem e (em IPv4) os IPs, e enfileira ($\to$ Seç.~\ref{sec:cabeado}).
+  \item \texttt{EthernetLinkSetCaptureEnabled} --- liga/desliga a análise dos
+        quadros (modo Sniffer/Ethernet).
+  \item \texttt{EthEventHandler} / \texttt{GotIpEventHandler} (\emph{callbacks}) ---
+        estado de link/IP.
+  \item \texttt{EthernetLinkIsConnected} / \texttt{...HasIp} / \texttt{...GetNetif}
+        / \texttt{...GetMac} --- consultas. O W5500 é \textbf{sniffer}: não tem IP
+        próprio.
+\end{itemize}
+
+\subsection{\texttt{network\_stats} (estatísticas, com mutex)}
+\begin{itemize}
+  \item \texttt{NetworkStatsInit} --- cria o \textbf{mutex} e zera os contadores.
+  \item \texttt{NetworkStatsReset} --- reinicia tudo (na troca de modo).
+  \item \texttt{NetworkStatsRecordFrame} --- \textbf{sob o mutex}, atualiza
+        contadores por classe, FCS, RSSI/SNR (mín/máx/média incremental), ruído e
+        tamanho médios, canal, fps (janela de 1\,s), tabela/lista de dispositivos e
+        últimos MAC/IP ($\to$ toda a Parte~II).
+  \item \texttt{NetworkStatsGetSnapshot} --- copia um retrato consistente (e
+        atualiza o total de descartes).
+  \item \texttt{TrackDevice} / \texttt{UpdateDeviceList} / \texttt{MacIsZero}
+        (estáticas) --- tabela limitada de MACs distintos e lista detalhada de
+        até 5 dispositivos.
+\end{itemize}
+
+\subsection{\texttt{mqtt\_publisher} (MQTT/JSON, TLS)}
+\begin{itemize}
+  \item \texttt{MqttPublisherInit} --- inicia o cliente MQTT (TLS via \emph{bundle}
+        de CAs + usuário/senha); reconecta sozinho quando o uplink sobe.
+  \item \texttt{MqttPublisherPublishStats} --- serializa em JSON a \textbf{identidade}
+        do nó (\texttt{node}: MAC/IP do WiFi, MAC do W5500), o modo, as métricas e
+        a lista de dispositivos, e publica; nada faz se desconectado.
+  \item \texttt{MqttPublisherReconnect} --- força nova conexão (reservado).
+  \item \texttt{MqttEventHandler} (\emph{callback}) --- rastreia o estado de conexão.
+  \item \texttt{MqttPublisherIsConnected} --- consulta de estado.
+\end{itemize}
+
+\subsection{\texttt{rt\_tasks} (tarefas, servidor, LEDs)}
+\begin{itemize}
+  \item \texttt{RtTasksStart} --- configura GPIOs (LEDs e ISR do botão) e
+        \textbf{cria as 5 tarefas} com suas prioridades ($\to$ ``o escalonador'').
+  \item \texttt{ButtonIsrHandler} (ISR) --- \emph{debounce} por tempo; só seta a
+        \emph{flag} (\texttt{IRAM\_ATTR}); o trabalho é diferido para o servidor.
+  \item \texttt{HandleButtonPress} (estática) --- avança o modo no ciclo de três
+        estados, (des)liga a captura WiFi/W5500, reinicia as estatísticas e
+        atualiza os LEDs. O uplink MQTT é sempre o WiFi.
+  \item \texttt{AperiodicServerTask} (thread) --- servidor de \emph{polling}
+        ($\to$ Seç.~\ref{sec:aperiodico}).
+  \item \texttt{AcquisitionTask} (thread) --- no simulador, produz quadros por
+        período; no sniffer, ocioso (o produtor é o \emph{callback}).
+  \item \texttt{AnalysisTask} (thread) --- drena \textbf{no máximo}
+        \texttt{MAX\_FRAMES\_PER\_ANALYSIS\_CYCLE} quadros e mede o WCET
+        ($\to$ Seç.~\ref{sec:wcet},~\ref{sec:func-wcet}).
+  \item \texttt{MqttTask} (thread) --- a cada 200\,ms tira \emph{snapshot} e publica.
+  \item \texttt{DisplayTask} (thread) --- a cada 500\,ms: LED azul (FCS alta),
+        \emph{log} e, com instrumentação ligada, o relatório do RTOS.
+  \item \texttt{RtTasksReport} (estática) --- relatório de ativações/CPU/pilha por
+        tarefa (\texttt{uxTaskGetSystemState}).
+  \item \texttt{UpdateModeLeds} / \texttt{ModeName} / \texttt{ModeShort} /
+        \texttt{ConfigureGpios} / \texttt{RtTasksGetMode} --- utilitários de I/O,
+        rótulos e estado.
+\end{itemize}
+
+\subsection{\texttt{fault\_injector} (didático, opcional)}
+\begin{itemize}
+  \item \texttt{FaultInjectorInject} --- quando \texttt{FAULT\_INJECTION\_ENABLED},
+        injeta quadros sintéticos com \texttt{fcs\_error} no pipeline; \emph{no-op}
+        quando desligado (o padrão).
+\end{itemize}
+
+\subsection{Medição de WCET (detalhe)}
+\label{sec:func-wcet}
+\begin{lstlisting}
+vTaskDelayUntil(&last_wake, period);
+int64_t start_us = esp_timer_get_time();   // (A) mede DEPOIS de acordar
+int processed = 0;
+while (processed < MAX_FRAMES_PER_ANALYSIS_CYCLE && FrameQueuePop(&record)) {
+  NetworkStatsRecordFrame(&record);        // (B) trabalho LIMITADO
+  processed++;
+}
+uint64_t elapsed_us = (uint64_t)(esp_timer_get_time() - start_us);
+if (elapsed_us > wcet_us) wcet_us = elapsed_us;   // (C) guarda o maximo
+\end{lstlisting}
+(A) cronometra só o trabalho; (B) o trabalho é \textbf{limitado} por ciclo (uma
+rajada de RF não estica a tarefa --- o excesso fica na fila); (C) registra o
+máximo observado.
+
+\subsection{Concorrência e bloqueio}
+As 5 tarefas (mais as internas) são \textbf{concorrentes} e podem rodar em
+paralelo nos 2 núcleos. Os pontos de bloqueio são controlados
+(Tabela~\ref{tab:bloqueio}).
+
+\begin{table}[H]
+\centering\small
+\caption{Pontos de bloqueio e por que são seguros.}\label{tab:bloqueio}
+\begin{tabular}{@{}p{3.6cm}p{4.2cm}p{5.6cm}@{}}
+\toprule
+\textbf{Onde bloqueia} & \textbf{Como} & \textbf{Por que é seguro} \\
+\midrule
+Toda tarefa periódica & \texttt{vTaskDelayUntil} & Bloqueio \emph{intencional}: dorme até o próximo período; libera a CPU. \\
+\texttt{network\_stats} & \texttt{xSemaphoreTake} (mutex) & Seção crítica curtíssima; herança de prioridade limita a inversão. \\
+\texttt{frame\_queue} & \texttt{xQueueSend/Receive}, \textbf{timeout 0} & \textbf{Não bloqueia}: em cheio descarta+conta; em vazio segue. \\
+Cliente MQTT & espera de rede & Roda em \textbf{tarefa separada} do esp-mqtt; não trava as nossas. \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+% #####################################################################
+\part*{Parte IV --- Operação, ligação física e interpretação}
+\addcontentsline{toc}{section}{Parte IV --- Operação e ligação física}
+
+\section{Ligação física}
+\label{sec:hardware}
+
+\subsection{Módulo W5500 (Ethernet por SPI)}
+O W5500 conecta-se ao ESP32 pelo barramento \textbf{SPI} (host \texttt{SPI3},
+clock 12\,MHz). A Tabela~\ref{tab:w5500} traz a pinagem (de
+\texttt{app\_config.h}).
+
+\begin{table}[H]
+\centering
+\caption{Pinagem W5500 $\leftrightarrow$ ESP32.}\label{tab:w5500}
+\begin{tabular}{@{}lll@{}}
+\toprule
+W5500 & ESP32 (GPIO) & Função \\
+\midrule
+SCLK & GPIO 18 & \emph{clock} SPI \\
+MOSI & GPIO 23 & \emph{master out} \\
+MISO & GPIO 19 & \emph{master in} \\
+SCS  & GPIO 5  & \emph{chip select} \\
+INT  & GPIO 4  & interrupção de RX \\
+RST  & (EN/3V3) & \emph{reset} (ativo-baixo) \\
+GND  & GND     & referência comum \\
+VCC  & 3V3 (ou 5V conf. módulo) & alimentação \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\noindent\textbf{Cuidados:} mantenha o \textbf{GND comum} entre ESP32 e W5500; o
+\texttt{gpio\_install\_isr\_service} precisa estar instalado \emph{antes} de subir
+o W5500 (a linha INT usa ISR); a inicialização é \emph{best-effort} (se ler
+\texttt{0x00} no \emph{version register}, em geral é conexão frouxa em
+MISO/RST/3V3).
+
+\subsection{LEDs e botão (opcionais)}
+Os LEDs são \textbf{opcionais} (apenas indicação visual); o botão é o
+\texttt{BOOT} nativo, então não exige fiação extra (Tabela~\ref{tab:leds}).
+
+\begin{table}[H]
+\centering
+\caption{LEDs e botão.}\label{tab:leds}
+\begin{tabular}{@{}lll@{}}
+\toprule
+Pino & GPIO & Uso \\
+\midrule
+LED verde    & GPIO 26 & aceso no modo \textbf{Simulador} \\
+LED vermelho & GPIO 25 & aceso no modo \textbf{Sniffer} (WiFi: vermelho; Ethernet: vermelho+verde) \\
+LED azul     & GPIO 27 & \textbf{pisca} quando a taxa de FCS $>5\%$ \\
+Botão        & GPIO 0 (BOOT) & evento aperiódico: avança o modo \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\noindent\textbf{Colisão a evitar:} os GPIOs dos LEDs (25/26/27) não colidem com
+os do SPI do W5500 (18/23/19/5/4); ao remapear, preserve essa separação.
+
+\section{Interpretação dos dados publicados}
+A cada 200\,ms a \texttt{MqttTask} publica um JSON no tópico
+\texttt{/rt\_monitor}, com \texttt{device\_id}, \texttt{mode} (\texttt{SIMULADOR},
+\texttt{SNIFFER\_WIFI} ou \texttt{SNIFFER\_ETH}), \texttt{timestamp\_s}
+(\emph{uptime}, não hora de relógio), um objeto \texttt{node} (identidade) e o
+objeto \texttt{metrics}. A Tabela~\ref{tab:metrics} resume a leitura.
+
+\begin{longtable}{@{}p{3.7cm}p{11cm}@{}}
+\caption{Campos de \texttt{metrics} e sua interpretação.}\label{tab:metrics}\\
+\toprule
+\textbf{Campo} & \textbf{Como interpretar} \\
+\midrule
+\endfirsthead
+\toprule \textbf{Campo} & \textbf{Como interpretar} \\ \midrule \endhead
+\texttt{total\_frames} & Cumulativo desde o último \emph{reset} (a troca de modo zera). \\
+\texttt{mgmt/ctrl/data\_frames} & Cumulativos por classe. Predomina \emph{gerência}; \texttt{ctrl} costuma ser 0 (Seç.~\ref{sec:pegadinhas}). \\
+\texttt{fcs\_errors}, \texttt{fcs\_error\_rate\_percent} & Integridade do enlace; acima de $5\%$ o LED azul pisca. \\
+\texttt{dropped\_records} & Perdas por \textbf{fila cheia} --- indicador de \textbf{sobrecarga de tempo real}. 0 = o pipeline acompanhou. \\
+\texttt{frames\_per\_sec} & Taxa instantânea (janela $\sim$1\,s). \\
+\texttt{rssi\_min/avg/max} & dBm; mais negativo = mais fraco. \\
+\texttt{snr\_min/avg/max} & A \textbf{média} é a leitura útil; extremos são artefatos de PHY. \\
+\texttt{noise\_floor\_avg} & Piso de ruído médio (dBm), $\approx -95$. \\
+\texttt{avg\_frame\_len} & Tamanho médio (bytes). \\
+\texttt{channel} & Canal de captura. \\
+\texttt{unique\_devices} & MACs distintos, limitado a 32 (32 = saturação proposital). \\
+\texttt{last\_tx\_mac} & MAC do último transmissor (pode ser o BSSID). \\
+\texttt{last\_src\_ip}/\texttt{last\_dst\_ip} & IPs do último quadro de dados; \texttt{"-"} em WPA2 (Seç.~\ref{sec:ip}). \\
+\bottomrule
+\end{longtable}
+
+\paragraph{Resumo prático.} Captura saudável: SNR médio alto, \texttt{dropped\_records}
+em 0 e taxa de FCS baixa. Domínio de gerência, \texttt{ctrl} em 0 e IPs ausentes
+(WPA2) são comportamentos \emph{esperados}, não falhas.
+
+\section{Pegadinhas (\emph{gotchas})}
+\label{sec:pegadinhas}
+\begin{itemize}
+  \item \textbf{\texttt{ctrl\_frames} fica em 0.} O modo promíscuo do ESP32
+        normalmente não entrega quadros de controle --- é esperado, não bug.
+  \item \textbf{IPs em \texttt{"-"} no WiFi.} Em WPA2 o payload é cifrado; o IP só
+        aparece em rede aberta ou na leitura cabeada (Seç.~\ref{sec:ip},~\ref{sec:cabeado}).
+  \item \textbf{Extremos de SNR são artefatos.} Leia a \textbf{média}; os
+        mín/máx por quadro oscilam com o piso de ruído.
+  \item \textbf{\texttt{unique\_devices} satura em 32.} Limite \emph{proposital}
+        (determinismo); não é a contagem real se houver $\ge 32$.
+  \item \textbf{Prioridade no FreeRTOS: número \emph{maior} = prioridade
+        \emph{maior}} --- o oposto de alguns RTOS. Por isso o servidor recebe
+        \texttt{configMAX\_PRIORITIES-1} e o display o menor.
+  \item \textbf{DM ``vira'' RM aqui.} Como $D_i=T_i$, os dois critérios dão a mesma
+        ordem de prioridades.
+  \item \textbf{Não há ``escalonador'' no \texttt{main/}.} Ele é o FreeRTOS
+        (Seç.~\ref{sec:kernel}); nós só definimos prioridades e criamos tarefas.
+  \item \textbf{W5500 lendo \texttt{0x00}.} Quase sempre conexão frouxa
+        (MISO/RST/3V3) ou falta de \emph{power-cycle} --- a init é
+        \emph{best-effort} e não derruba o sistema.
+  \item \textbf{Sem ruído na leitura cabeada.} Não é defeito: a Ethernet é meio
+        guiado, sem RSSI/SNR/ruído de RF (Seç.~\ref{sec:cabeado}).
+  \item \textbf{Binário ``que não muda'' após editar um \texttt{.h}.} O \emph{build}
+        incremental pode reaproveitar objetos; ao mudar um \emph{header} de
+        configuração, faça \texttt{idf.py fullclean} antes de recompilar.
+\end{itemize}
+
+\section{Instrumentação e depuração do RTOS}
+Defina \texttt{RT\_TRACE\_ENABLED 1} em \texttt{app\_config.h}, recompile e grave.
+Há dois recursos: \textbf{(1) \emph{trace} por tarefa} (registra o instante de
+cada ativação, expondo o padrão periódico 20/50/200/500\,ms) e \textbf{(2)
+relatório de utilização} (\texttt{RtTasksReport}, via
+\texttt{uxTaskGetSystemState}, imprime por tarefa: ativações/período, CPU\% e
+folga de pilha). O relatório sai em \texttt{INFO} (visível no \texttt{idf.py
+monitor}), ligando a teoria ($U_i=C_i/T_i$, ordem DM) à medição real na placa.
+
+\section{Cenários de demonstração}
+\begin{longtable}{@{}p{4.2cm}p{5.8cm}p{4.4cm}@{}}
+\toprule
+\textbf{Ação} & \textbf{Métrica afetada} & \textbf{Conceito} \\
+\midrule
+Aproximar/afastar do AP & RSSI e SNR sobem/descem & Camada física \\
+Tráfego intenso no canal & Quadros/s e dispositivos sobem & Carga de enlace \\
+Interferência/congestão & Taxa de FCS sobe & Integridade do enlace \\
+Pressionar o botão em rajada & Nenhuma métrica de rede degrada & Servidor aperiódico \\
+Ciclar os três modos & Troca de fonte/uplink sem perder \emph{timing} & Evento aperiódico \\
+Modo Sniffer/Ethernet & PHY de RF some, IPs aparecem & Cabeado $\times$ sem fio \\
+\bottomrule
+\end{longtable}
+
+\section*{Apêndice --- Comparação FreeRTOS \texorpdfstring{$\times$}{x} NKE/FakeOS}
+\addcontentsline{toc}{section}{Apêndice --- FreeRTOS x NKE/FakeOS}
+Este projeto \textbf{usa} o escalonador do FreeRTOS; o outro trabalho do autor
+(nano-kernel \textbf{NKE/FakeOS}, ATmega328P) \textbf{implementa} um do zero. A
+Tabela~\ref{tab:nke} resume --- os dois cobrem o espectro: um mostra o mecanismo
+por dentro, o outro como usar um RTOS real.
+
+\begin{table}[H]
+\centering\small
+\caption{FreeRTOS (este projeto) $\times$ NKE/FakeOS (do autor).}\label{tab:nke}
+\begin{tabular}{@{}lll@{}}
+\toprule
+Aspecto & NKE/FakeOS & FreeRTOS (este projeto) \\
+\midrule
+Escalonador & escrito pelo autor & comunidade FreeRTOS \\
+Decisão & \texttt{switchTask}/\texttt{sortReadyListByPeriod} & \texttt{vTaskSwitchContext} \\
+Critério & RM (período) & DM (= RM aqui) \\
+Preempção & asm AVR & \emph{port} Xtensa; SMP (2 núcleos) \\
+\emph{Tick} & 100\,ms (Timer1) & 1\,ms (HW) \\
+Aperiódico & \emph{sporadic server} (manual) & \emph{polling server} \\
+Herança de prioridade & manual (baixa \texttt{Period}) & mutex (embutida) \\
+WCET & assumido (parâmetro) & medido \\
+Memória & pilhas estáticas 128\,B & heap\_4 + boot \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+% #####################################################################
+\section{Possíveis perguntas do professor (arguição)}
+\label{sec:arguicao}
+Respostas objetivas às perguntas típicas de banca, cada uma apontando o
+\textbf{arquivo}, a \textbf{função} e a(s) \textbf{linha(s)} no código, além de
+\emph{quem chama}. As referências ``($\to$ Seç.)'' remetem à explicação completa
+nas partes anteriores, sem repeti-la.
+
+\subsection*{P1 --- Onde está o escalonador? Como funciona, qual o tipo e quem o chama?}
+\textbf{Tipo.} Escalonador \textbf{preemptivo de prioridade fixa},
+\emph{multicore} (SMP, 2 núcleos); a atribuição de prioridades segue
+\textbf{Deadline Monotonic}. Ponto central: \textbf{não há escalonador escrito
+neste projeto} --- ele é o \textbf{próprio FreeRTOS}.
+
+\textbf{Onde (no kernel).} A decisão ``qual tarefa roda agora'' está em
+\texttt{components/freertos/FreeRTOS-Kernel/tasks.c}: o \emph{tick} de HW a
+1\,ms chama \texttt{xTaskIncrementTick} (desbloqueia tarefas cujo período venceu
+e pede preempção) $\to$ \texttt{vTaskSwitchContext} $\to$
+\texttt{taskSELECT\_HIGHEST\_PRIORITY\_TASK}; a troca de contexto em si é o
+\emph{port} Xtensa em \emph{assembly} ($\to$ Seç.~\ref{sec:kernel}).
+
+\textbf{Onde (nosso código).} Fazemos apenas duas coisas: (1) definir as
+\textbf{prioridades} em \texttt{app\_config.h} (linhas 87--91,
+\texttt{PRIORITY\_*}); (2) \textbf{criar as tarefas} em \texttt{rt\_tasks.c},
+função \texttt{RtTasksStart} (linhas 397--411), com cinco \texttt{xTaskCreate}.
+
+\textbf{Quem chama.} O escalonador é \textbf{iniciado automaticamente} pelo
+ESP-IDF (\texttt{vTaskStartScheduler}, na inicialização do sistema) \emph{antes}
+de \texttt{app\_main} --- por isso não o iniciamos manualmente. \texttt{app\_main}
+(\texttt{main.c}:49) só cria as tarefas ao final, via \texttt{RtTasksStart}
+(\texttt{main.c}:85); a partir daí o escalonador assume. Reimplementação didática
+em C puro do mesmo mecanismo: \texttt{tools/escalonador\_exemplo.c}.
+
+\subsection*{P2 --- Qual servidor aperiódico é usado? Como funciona, onde está e quem o chama?}
+\textbf{Tipo.} \textbf{Servidor de \emph{polling}} (o mais simples: o orçamento
+não consumido é \emph{descartado} a cada período) ($\to$ Seç.~\ref{sec:aperiodico}).
+
+\textbf{Como funciona.} Tarefa periódica de \textbf{prioridade máxima} com período
+de 20\,ms (\texttt{APERIODIC\_SERVER\_PERIOD\_MS}) e orçamento de 5\,ms
+(\texttt{APERIODIC\_SERVER\_BUDGET\_MS}, \texttt{app\_config.h}:80--81). A cada
+período recarrega o orçamento e atende o botão pendente até esgotá-lo; isso limita
+a interferência sobre as periódicas (entra na conta como $C=5$\,ms, $T=20$\,ms).
+
+\textbf{Onde.} \texttt{AperiodicServerTask} em \texttt{rt\_tasks.c}, linhas
+207--224.
+
+\textbf{Quem chama.} Criada por \texttt{RtTasksStart} (\texttt{rt\_tasks.c}:401)
+com prioridade \texttt{PRIORITY\_APERIODIC\_SERVER = configMAX\_PRIORITIES-1}
+(\texttt{app\_config.h}:87). A requisição vem da \textbf{ISR do botão}
+\texttt{ButtonIsrHandler} (\texttt{rt\_tasks.c}:171--179), que só sinaliza a
+\emph{flag} \texttt{g\_button\_pressed} (com \emph{debounce}); o servidor consome
+a \emph{flag} e executa \texttt{HandleButtonPress} (\texttt{rt\_tasks.c}:187--194),
+que avança o modo.
+
+\subsection*{P3 --- Onde e como o tempo é medido? Quem chama?}
+Há \textbf{duas bases de tempo}:
+\begin{itemize}
+  \item \textbf{Relógio de alta resolução} \texttt{esp\_timer\_get\_time()}
+        (microssegundos, timer de HW). Usado em: medição de WCET
+        (\texttt{rt\_tasks.c}:280 e 290), \emph{debounce} do botão
+        (\texttt{rt\_tasks.c}:174), contabilização do orçamento do servidor
+        (\texttt{rt\_tasks.c}:219 e 221) e janela de \emph{fps}
+        (\texttt{network\_stats.c}:36 e 162--168).
+  \item \textbf{\emph{Tick} do FreeRTOS} (1\,ms, \texttt{CONFIG\_FREERTOS\_HZ=1000}):
+        \texttt{xTaskGetTickCount} + \texttt{pdMS\_TO\_TICKS} + \texttt{vTaskDelayUntil}
+        dão a \textbf{periodicidade sem \emph{drift}} de todas as tarefas --- um
+        \texttt{vTaskDelayUntil} no topo de cada laço (\texttt{rt\_tasks.c}:213,
+        244, 276, 313 e 340) ($\to$ Seç.~\ref{sec:aperiodico} e a subseção de
+        \texttt{vTaskDelayUntil}).
+\end{itemize}
+\textbf{Quem chama.} O laço de cada tarefa (para o período) e a
+\texttt{AnalysisTask}/ISR/servidor (para o relógio de microssegundos).
+
+\subsection*{P4 --- Onde o WCET é medido e contabilizado? Quem chama?}
+\textbf{Onde.} Na \texttt{AnalysisTask} (\texttt{rt\_tasks.c}, linhas 267--300).
+Cronometra-se \emph{só o trabalho} (depois do \texttt{vTaskDelayUntil}):
+\texttt{start\_us} na linha 280, tempo decorrido na 290 e o \textbf{máximo
+observado} guardado em \texttt{wcet\_us} nas linhas 291--293; a cada 1000 ciclos o
+valor é registrado em \emph{log} (linhas 294--298)
+($\to$ Seç.~\ref{sec:wcet},~\ref{sec:func-wcet}).
+
+\textbf{Limite superior garantido.} O trabalho por ciclo é \textbf{limitado} a
+\texttt{MAX\_FRAMES\_PER\_ANALYSIS\_CYCLE}$=32$ quadros (\texttt{app\_config.h}:112;
+laço em \texttt{rt\_tasks.c}:285): uma rajada de RF não estica a tarefa --- o
+excedente fica na fila para o próximo ciclo.
+
+\textbf{Quem chama.} A própria \texttt{AnalysisTask}, criada por
+\texttt{RtTasksStart} (\texttt{rt\_tasks.c}:405). Esse $C_i$ medido é o parâmetro
+das tabelas de escalonabilidade (Seç.~\ref{sec:escalon}).
+
+\subsection*{P5 --- Que gerência de memória é usada? Onde está e quem chama?}
+\textbf{Tipo.} Alocador dinâmico do FreeRTOS \textbf{\texttt{heap\_4}} (lista de
+blocos livres com \emph{coalescência}), configurado no \texttt{sdkconfig} (padrão
+do ESP-IDF) ($\to$ subseção ``Memória e determinismo'', Seç.~\ref{sec:inversao}
+adiante).
+
+\textbf{Estratégia.} \textbf{Toda} a alocação dinâmica ocorre \textbf{no boot}; o
+regime permanente \textbf{não faz} \texttt{malloc}/\texttt{free} (sem \emph{jitter}
+de alocação). Pontos de alocação:
+\begin{itemize}
+  \item Pilhas das 5 tarefas: \texttt{xTaskCreate} em \texttt{RtTasksStart}
+        (\texttt{rt\_tasks.c}:401--409), tamanhos \texttt{STACK\_*}
+        (\texttt{app\_config.h}:96--100).
+  \item Fila: \texttt{xQueueCreate} em \texttt{FrameQueueInit}
+        (\texttt{frame\_queue.c}:14), \textbf{limitada} a 64
+        (\texttt{FRAME\_QUEUE\_LENGTH}).
+  \item Mutex: \texttt{xSemaphoreCreateMutex} em \texttt{NetworkStatsInit}
+        (\texttt{network\_stats.c}:106).
+  \item Clientes WiFi/MQTT: nos respectivos \texttt{*Init}, chamados por
+        \texttt{app\_main} no boot.
+\end{itemize}
+Estruturas de tamanho fixo (fila 64; tabela de 32 MACs em
+\texttt{network\_stats.c}:23) trocam capacidade ilimitada por \textbf{determinismo}.
+
+\textbf{Quem chama.} \texttt{app\_main} (\texttt{main.c}:49--91), na ordem de
+inicialização, e \texttt{RtTasksStart} ao final.
+
+\subsection*{P6 --- Onde ocorre a herança de prioridade? Quais tarefas se bloqueiam? Onde a inversão é prevenida?}
+\textbf{Onde / mecanismo.} No \textbf{mutex} \texttt{g\_mutex} de
+\texttt{network\_stats.c}, criado com \texttt{xSemaphoreCreateMutex}
+(\texttt{network\_stats.c}:106). O mutex do FreeRTOS \textbf{já implementa herança
+de prioridade} ($\to$ Seç.~\ref{sec:inversao},~\ref{sec:mutex}).
+
+\textbf{Quais tarefas se bloqueiam nele} (todas as que tocam \texttt{g\_stats}):
+\begin{itemize}
+  \item \texttt{AnalysisTask} (escritora), via \texttt{NetworkStatsRecordFrame}
+        --- \texttt{xSemaphoreTake} em \texttt{network\_stats.c}:121.
+  \item \texttt{MqttTask} e \texttt{DisplayTask} (leitoras), via
+        \texttt{NetworkStatsGetSnapshot} --- \texttt{network\_stats.c}:174.
+  \item O \textbf{servidor aperiódico}, na troca de modo, via
+        \texttt{NetworkStatsReset} --- \texttt{network\_stats.c}:115.
+\end{itemize}
+
+\textbf{Onde a inversão é prevenida.} (1) pela \textbf{herança} embutida no mutex,
+que faz o detentor herdar temporariamente a prioridade do bloqueado mais
+prioritário; (2) por \textbf{seções críticas curtíssimas} (só atualização/cópia
+de contadores, sem I/O) e \textbf{sempre} liberadas com \texttt{xSemaphoreGive}
+(\texttt{network\_stats.c}:117, 170 e 183). Ver também a Tabela~\ref{tab:bloqueio}.
+
+\textbf{Quem chama.} As tarefas acima, todas criadas por \texttt{RtTasksStart}.
+
+\subsection*{P7 --- Quantas tarefas existem e quais são?}
+\textbf{Cinco tarefas nossas}, todas criadas em \texttt{RtTasksStart}
+(\texttt{rt\_tasks.c}:401--409), em ordem de prioridade \emph{decrescente}:
+\begin{enumerate}
+  \item \texttt{AperiodicServerTask} --- servidor de \emph{polling} do botão
+        (20\,ms, prioridade máxima).
+  \item \texttt{AcquisitionTask} --- produtor de quadros no simulador (50\,ms).
+  \item \texttt{AnalysisTask} --- drena a fila e mede o WCET (50\,ms).
+  \item \texttt{MqttTask} --- publica o JSON (200\,ms).
+  \item \texttt{DisplayTask} --- LEDs e \emph{log} (500\,ms).
+\end{enumerate}
+Além dessas, o ESP-IDF cria \textbf{tarefas internas} (WiFi, esp-mqtt,
+\texttt{esp\_timer}, \texttt{ipc} por núcleo e \texttt{idle} por núcleo). Resumo
+na Tabela~\ref{tab:tarefas} e na Seç.~\ref{sec:freertos-uso}.
+
+% =====================================================================
+\section*{Referências}
+\addcontentsline{toc}{section}{Referências}
+\begin{thebibliography}{9}
+\bibitem{ref:livro} Livro-texto da disciplina (\texttt{LivroRômulo.pdf}).
+\bibitem{ref:wcetsurvey} \emph{The Worst-Case Execution-Time Problem: Overview of
+Methods and Survey of Tools}.
+\bibitem{ref:wcetauto} \emph{WCET Analysis of Automotive Software}.
+\bibitem{ref:freertosmem} \emph{Entendendo a alocação dinâmica de memória no FreeRTOS}.
+\bibitem{ref:memsurvey} \emph{Survey on Memory Allocation}.
+\bibitem{ref:servidores} \emph{Servidores para Tarefas Aperiódicas} (material da disciplina).
+\bibitem{ref:dm} \emph{Algoritmo Deadline Monotonic} / \texttt{rm\_dm\_edf\_teoria} (material da disciplina).
+\bibitem{ref:espidf} Espressif. \emph{ESP-IDF Programming Guide}.
+\url{https://docs.espressif.com/projects/esp-idf/}
+\bibitem{ref:freertos} \emph{FreeRTOS, Real Time Kernel}. \url{https://www.freertos.org/}
+\end{thebibliography}
+
+\end{document}

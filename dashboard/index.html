@@ -1,0 +1,235 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+    <meta charset="utf-8">
+    <title>ESP32-RT WiFi Link Health Analyzer</title>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/paho-mqtt/1.0.1/mqttws31.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+    <style>
+        :root { --bg:#f0f2f5; --card:#fff; --accent:#007bff; --ink:#2c3e50; }
+        body { font-family: Arial, Helvetica, sans-serif; margin: 20px; background: var(--bg); color: var(--ink); }
+        .container { max-width: 1000px; margin: auto; }
+        h1 { font-size: 1.5em; }
+        .status { padding: 10px; margin: 10px 0; border-radius: 6px; font-weight: bold; }
+        .online { background: #d4edda; color: #155724; }
+        .offline { background: #f8d7da; color: #721c24; }
+        .badge { display:inline-block; max-width:100%; box-sizing:border-box; padding:3px 9px; border-radius:12px; font-size:.8rem; font-weight:600; line-height:1.3; color:#fff; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+        .sim { background:#28a745; } .snf { background:#dc3545; } .eth { background:#3498db; }
+        .metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px,1fr)); gap: 12px; margin: 16px 0; }
+        .card { background: var(--card); padding: 14px; border-radius: 8px; box-shadow: 0 1px 4px rgba(0,0,0,.08); text-align: center; }
+        .card h3 { margin: 0 0 8px; font-size: .9em; color:#666; font-weight:600; }
+        .card .value { font-size: 1.8em; font-weight: bold; color: var(--accent); }
+        .card .sub { font-size:.75em; color:#888; margin-top:4px; }
+        .charts { display:grid; grid-template-columns: 2fr 1fr; gap:16px; }
+        .panel { background: var(--card); padding: 14px; border-radius: 8px; box-shadow: 0 1px 4px rgba(0,0,0,.08); }
+        canvas { max-height: 280px; }
+        footer { margin-top: 24px; font-size: .8em; color: gray; text-align: center; }
+        @media (max-width: 760px) { .charts { grid-template-columns: 1fr; } }
+    </style>
+</head>
+<body>
+<div class="container">
+    <h1>📡 ESP32-RT — Analisador de Saúde de Enlace WiFi</h1>
+    <div id="mqtt-status" class="status offline">MQTT: Desconectado</div>
+
+    <div class="panel" style="margin:10px 0; padding:10px 14px; font-size:.85em;">
+        <strong>ESP32</strong> &nbsp;·&nbsp;
+        <strong>WiFi</strong> MAC <span id="wifiMac">--</span> / IP <span id="wifiIp">-</span>
+        &nbsp;|&nbsp;
+        <strong>W5500</strong> <span id="ethId">não conectado</span>
+    </div>
+
+    <div class="metrics">
+        <div class="card"><h3>Modo</h3><div class="value" id="mode"><span class="badge sim">---</span></div><div class="sub">canal <span id="channel">-</span></div></div>
+        <div class="card"><h3>Total de quadros</h3><div class="value" id="total">0</div></div>
+        <div class="card"><h3>Quadros/s</h3><div class="value" id="fps">0</div></div>
+        <div class="card"><h3>RSSI médio</h3><div class="value" id="rssi">0</div><div class="sub">dBm (min <span id="rssimin">0</span> / max <span id="rssimax">0</span>)</div></div>
+        <div class="card"><h3>SNR médio</h3><div class="value" id="snr">0</div><div class="sub">dB (min <span id="snrmin">0</span> / max <span id="snrmax">0</span>)</div></div>
+        <div class="card"><h3>Erros de FCS</h3><div class="value" id="fcs">0.0</div><div class="sub">% dos quadros</div></div>
+        <div class="card"><h3>Descartados</h3><div class="value" id="dropped">0</div><div class="sub">fila cheia</div></div>
+        <div class="card"><h3>Tam. médio</h3><div class="value" id="len">0</div><div class="sub">bytes/quadro</div></div>
+        <div class="card"><h3>Dispositivos</h3><div class="value" id="devices">0</div><div class="sub">MACs distintos</div></div>
+        <div class="card"><h3>Último dispositivo</h3><div class="value" id="lastmac" style="font-size:1em">--</div><div class="sub" id="lastip">-</div></div>
+    </div>
+
+    <div class="charts">
+        <div class="panel"><canvas id="rateChart"></canvas></div>
+        <div class="panel"><canvas id="typeChart"></canvas></div>
+    </div>
+    <div class="panel" style="margin-top:16px;"><canvas id="rssiChart"></canvas></div>
+
+    <div class="panel" style="margin-top:16px;">
+        <h3 style="margin-top:0;font-size:1em;color:#666;">Dispositivos (até 5, com dados por device)</h3>
+        <table style="width:100%;border-collapse:collapse;font-size:.85em;">
+            <thead><tr style="text-align:left;color:#666;border-bottom:1px solid #ddd;">
+                <th>MAC</th><th>Quadros</th><th>RSSI (dBm)</th><th>IP origem → destino</th>
+            </tr></thead>
+            <tbody id="devBody"><tr><td colspan="4" style="color:#888;">sem dados</td></tr></tbody>
+        </table>
+    </div>
+
+    <div class="panel" style="margin-top:16px;">
+        <h3 style="margin-top:0;font-size:1em;color:#666;">Comparativo WiFi (sem fio) × W5500 (cabeado)</h3>
+        <table style="width:100%;border-collapse:collapse;font-size:.85em;">
+            <thead><tr style="text-align:left;color:#666;border-bottom:1px solid #ddd;">
+                <th>Métrica</th><th>WiFi (sem fio)</th><th>W5500 (cabeado)</th>
+            </tr></thead>
+            <tbody id="cmpBody"><tr><td colspan="3" style="color:#888;">alterne os modos (botão BOOT) para preencher as duas colunas…</td></tr></tbody>
+        </table>
+        <div class="sub" style="font-size:.75em;color:#888;margin-top:6px;">
+            Cada coluna guarda o último dado do seu modo. No cabo (rede comutada) só
+            chegam broadcast/ARP/DHCP + tráfego próprio, e não há RSSI/SNR (conceitos
+            de rádio) — por isso a comparação evidencia <em>meio compartilhado × comutado</em>.
+        </div>
+    </div>
+
+    <footer>Dados via MQTT, tópico <strong>/rt_monitor</strong> | Broker HiveMQ Cloud (TLS) — métricas de PHY/enlace, MAC do transmissor e IPs origem/destino (sem payload).</footer>
+</div>
+
+<script>
+    // HiveMQ Cloud — endpoint WebSocket sobre TLS (porta 8884, path /mqtt).
+    // Fill in your HiveMQ Cloud instance. NEVER commit real credentials.
+    const BROKER_HOST = "YOUR-INSTANCE.s1.eu.hivemq.cloud";
+    const BROKER_PORT = 8884;
+    const BROKER_PATH = "/mqtt";
+    const USERNAME = "";  // fill in your MQTT username
+    const PASSWORD = "";  // fill in your MQTT password
+    const TOPIC = "/rt_monitor";
+    const MAX_POINTS = 30;
+
+    const client = new Paho.MQTT.Client(BROKER_HOST, BROKER_PORT, BROKER_PATH,
+                                        "web_" + Math.random().toString(16).slice(2));
+    const labels = [], fpsSeries = [], rssiSeries = [];
+    let rateChart, typeChart, rssiChart;
+    const num = (v) => (typeof v === "number" ? v : 0);
+    const $ = (id) => document.getElementById(id);
+
+    // Comparativo: ultimo snapshot de metricas de cada modo de captura.
+    let lastWifi = null, lastEth = null;
+    const fmt = (v, d) => (typeof v === "number" ? v.toFixed(d || 0) : (v || "—"));
+
+    function renderComparison() {
+        if (!lastWifi && !lastEth) return;
+        const cell = (v) => (v == null ? "—" : v);
+        const rows = [
+            ["Quadros/s", lastWifi && fmt(lastWifi.frames_per_sec), lastEth && fmt(lastEth.frames_per_sec)],
+            ["Total de quadros", lastWifi && num(lastWifi.total_frames), lastEth && num(lastEth.total_frames)],
+            ["Erros de FCS (%)", lastWifi && fmt(lastWifi.fcs_error_rate_percent, 1), lastEth && fmt(lastEth.fcs_error_rate_percent, 1)],
+            ["Descartados", lastWifi && num(lastWifi.dropped_records), lastEth && num(lastEth.dropped_records)],
+            ["RSSI médio (dBm)", lastWifi && fmt(lastWifi.rssi_avg), lastEth ? "N/A (cabo)" : null],
+            ["Tam. médio (B)", lastWifi && fmt(lastWifi.avg_frame_len), lastEth && fmt(lastEth.avg_frame_len)],
+            ["Dispositivos", lastWifi && num(lastWifi.unique_devices), lastEth && num(lastEth.unique_devices)],
+        ];
+        $("cmpBody").innerHTML = rows.map((r) =>
+            '<tr style="border-bottom:1px solid #f0f0f0;"><td>' + r[0]
+            + '</td><td>' + cell(r[1]) + '</td><td>' + cell(r[2]) + '</td></tr>'
+        ).join("");
+    }
+
+    function setStatus(on) {
+        const el = $("mqtt-status");
+        el.textContent = on ? "MQTT: Conectado ✅" : "MQTT: Desconectado ❌";
+        el.className = "status " + (on ? "online" : "offline");
+    }
+
+    client.onConnectionLost = (e) => { setStatus(false); console.log("Conexão perdida", e); };
+
+    client.onMessageArrived = (msg) => {
+        let p;
+        try { p = JSON.parse(msg.payloadString); } catch (e) { return; }
+        const m = p.metrics || {};
+
+        const mode = p.mode || "---";
+        // Badge: verde=Simulador, azul=Sniffer+Ethernet (cabeado), vermelho=Sniffer/WiFi.
+        const badgeClass = mode === "SIMULADOR" ? "sim"
+            : (mode === "SNIFFER_ETH" ? "eth" : "snf");
+        $("mode").innerHTML = '<span class="badge ' + badgeClass + '">' + mode + '</span>';
+
+        // Identidade do no (WiFi MAC/IP; W5500 MAC quando o link estiver up).
+        const node = p.node || {};
+        $("wifiMac").textContent = node.wifi_mac || "--";
+        $("wifiIp").textContent = node.wifi_ip || "-";
+        $("ethId").textContent = node.eth_connected
+            ? ("MAC " + (node.eth_mac || "--") + " (sniffer, sem IP)")
+            : "não conectado";
+
+        $("channel").textContent = num(m.channel);
+        $("total").textContent = num(m.total_frames);
+        $("fps").textContent = num(m.frames_per_sec).toFixed(0);
+        $("rssi").textContent = num(m.rssi_avg).toFixed(0);
+        $("rssimin").textContent = num(m.rssi_min);
+        $("rssimax").textContent = num(m.rssi_max);
+        $("snr").textContent = num(m.snr_avg).toFixed(0);
+        $("snrmin").textContent = num(m.snr_min);
+        $("snrmax").textContent = num(m.snr_max);
+        $("fcs").textContent = num(m.fcs_error_rate_percent).toFixed(1);
+        $("dropped").textContent = num(m.dropped_records);
+        $("len").textContent = num(m.avg_frame_len).toFixed(0);
+        $("devices").textContent = num(m.unique_devices);
+        $("lastmac").textContent = m.last_tx_mac || "--";
+        $("lastip").textContent = (m.last_src_ip && m.last_src_ip !== "-")
+            ? (m.last_src_ip + " → " + (m.last_dst_ip || "?")) : "sem IP";
+
+        // Time series
+        labels.push(new Date().toLocaleTimeString());
+        fpsSeries.push(num(m.frames_per_sec));
+        rssiSeries.push(num(m.rssi_avg));
+        if (labels.length > MAX_POINTS) { labels.shift(); fpsSeries.shift(); rssiSeries.shift(); }
+        // 'none' = atualiza sem animacao: essencial para fluxo de tempo real
+        // (5 msg/s); com animacao os quadros se acumulam e o grafico congela.
+        rateChart.update('none');
+        rssiChart.update('none');
+
+        // Frame-class distribution
+        typeChart.data.datasets[0].data = [num(m.mgmt_frames), num(m.ctrl_frames), num(m.data_frames)];
+        typeChart.update('none');
+
+        // Lista de dispositivos (até 5, com dados por device)
+        const devs = Array.isArray(m.devices) ? m.devices : [];
+        const body = $("devBody");
+        if (devs.length === 0) {
+            body.innerHTML = '<tr><td colspan="4" style="color:#888;">sem dados</td></tr>';
+        } else {
+            body.innerHTML = devs.map(function (d) {
+                const ip = (d.src_ip && d.src_ip !== "-")
+                    ? (d.src_ip + " → " + (d.dst_ip || "?")) : "—";
+                return '<tr style="border-bottom:1px solid #f0f0f0;"><td>' + (d.mac || "--")
+                    + '</td><td>' + num(d.frames) + '</td><td>' + num(d.rssi)
+                    + '</td><td>' + ip + '</td></tr>';
+            }).join("");
+        }
+
+        // Comparativo WiFi x cabeado: guarda o ultimo dado de cada modo.
+        if (mode === "SNIFFER_ETH") lastEth = m;
+        else if (mode === "SNIFFER_WIFI") lastWifi = m;
+        renderComparison();
+    };
+
+    window.onload = () => {
+        rateChart = new Chart($("rateChart"), {
+            type: "line",
+            data: { labels, datasets: [{ label: "Quadros/s", data: fpsSeries, borderColor: "#007bff", backgroundColor: "rgba(0,123,255,.1)", fill: true, tension: .3 }] },
+            options: { animation: false, responsive: true, plugins: { title: { display: true, text: "Taxa de quadros (janela ~1 s)" } }, scales: { y: { beginAtZero: true } } }
+        });
+        rssiChart = new Chart($("rssiChart"), {
+            type: "line",
+            data: { labels, datasets: [{ label: "RSSI médio (dBm)", data: rssiSeries, borderColor: "#e67e22", backgroundColor: "rgba(230,126,34,.1)", fill: true, tension: .3 }] },
+            options: { animation: false, responsive: true, plugins: { title: { display: true, text: "Intensidade de sinal (RSSI medio)" } }, scales: { y: { suggestedMin: -100, suggestedMax: -20 } } }
+        });
+        typeChart = new Chart($("typeChart"), {
+            type: "doughnut",
+            data: { labels: ["Gerência", "Controle", "Dados"], datasets: [{ data: [0,0,0], backgroundColor: ["#9b59b6", "#f1c40f", "#1abc9c"] }] },
+            options: { animation: false, responsive: true, plugins: { title: { display: true, text: "Classe de quadro (acumulado)" }, legend: { position: "bottom" } } }
+        });
+
+        client.connect({
+            useSSL: true,
+            userName: USERNAME,
+            password: PASSWORD,
+            onSuccess: () => { setStatus(true); client.subscribe(TOPIC); },
+            onFailure: (e) => { setStatus(false); console.warn("Falha ao conectar", e); }
+        });
+    };
+</script>
+</body>
+</html>

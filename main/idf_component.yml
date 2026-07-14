@@ -1,0 +1,5 @@
+## Component manifest. The W5500 driver ships inside the esp_eth component of
+## ESP-IDF itself, so no external managed components are required.
+dependencies:
+  idf:
+    version: ">=5.1"

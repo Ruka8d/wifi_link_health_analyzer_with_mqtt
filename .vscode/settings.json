@@ -1,0 +1,17 @@
+{
+  "idf.currentSetup": "d:\\Espressif\\esp\\v5.4.2\\esp-idf",
+  "idf.customExtraVars": {
+    "IDF_TARGET": "esp32"
+  },
+  "clangd.path": "D:\\Espressif\\Espressif\\tools\\esp-clang\\esp-18.1.2_20240912\\esp-clang\\bin\\clangd.exe",
+  "clangd.arguments": [
+    "--background-index",
+    "--query-driver=**",
+    "--compile-commands-dir=d:\\Faculdade\\UERGS\\Sistemas de Tempo Real\\trabalho_sistemas_tempo_real\\build"
+  ],
+  "idf.openOcdConfigs": [
+    "board/esp32-wrover-kit-3.3v.cfg"
+  ],
+  "idf.flashType": "UART",
+  "idf.portWin": "COM5"
+}

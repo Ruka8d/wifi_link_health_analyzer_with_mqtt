@@ -1,0 +1,25 @@
+idf_component_register(
+    SRCS
+        "main.c"
+        "frame_queue.c"
+        "frame_simulator.c"
+        "fault_injector.c"
+        "wifi_manager.c"
+        "network_stats.c"
+        "mqtt_publisher.c"
+        "ethernet_link.c"
+        "rt_tasks.c"
+    INCLUDE_DIRS "."
+    REQUIRES
+        driver
+        esp_wifi
+        esp_eth
+        esp_netif
+        esp_event
+        esp_timer
+        mqtt
+        json
+        nvs_flash
+        esp-tls
+        mbedtls
+)

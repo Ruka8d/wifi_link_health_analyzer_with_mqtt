@@ -1,0 +1,35 @@
+# Credenciais — nunca versionar (ver main/secrets.h.example)
+main/secrets.h
+secrets.h
+
+# Artefatos de build do ESP-IDF (caso compile dentro do projeto)
+build/
+sdkconfig
+sdkconfig.old
+
+# Instrucoes internas do assistente (nao versionar)
+CLAUDE.md
+
+# Configuracao local do Claude Code
+.claude/settings.local.json
+
+# Materiais auxiliares locais (proposta, scripts, logo) - nao versionar
+utils_do_not_push/
+
+# Python (cache do script de testes)
+__pycache__/
+*.pyc
+
+# SO / editor
+Thumbs.db
+.DS_Store
+
+# Artigo (fica no disco, fora do git)
+*.rar
+
+# docs/: versionar APENAS a documentacao unificada e o plano de testes.
+# O artigo e o Escalonador Manual ficam no disco, mas fora do git.
+/docs/*
+!/docs/Documentacao Unificada STR.tex
+!/docs/Documentacao Unificada STR.pdf
+!/docs/Plano de Testes.md
