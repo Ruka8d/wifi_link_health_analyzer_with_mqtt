@@ -1,6 +1,8 @@
 # Credenciais — nunca versionar (ver main/secrets.h.example)
 main/secrets.h
 secrets.h
+# Excecao: stub de teste (credenciais FALSAS) tem de ser versionado p/ o CI host
+!test/host/stubs/secrets.h
 
 # Artefatos de build do ESP-IDF (caso compile dentro do projeto)
 build/
